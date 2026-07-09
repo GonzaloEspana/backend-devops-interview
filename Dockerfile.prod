@@ -1,0 +1,44 @@
+# Dockerfile.prod
+FROM python:3.14-rc-slim as builder
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+ENV PYTHONUNBUFFERED=1
+
+WORKDIR /app
+
+COPY pyproject.toml uv.lock ./
+# Instalamos las dependencias usando uv en el contenedor del builder
+RUN /bin/uv sync --frozen --no-dev --python-preference managed
+
+FROM python:3.14-rc-slim
+
+ENV PYTHONUNBUFFERED=1
+
+WORKDIR /app
+
+# Creamos un usuario sin privilegios por seguridad
+RUN addgroup --system appgroup && adduser --system --group appuser
+
+# Instalamos las dependencias en el contenedor final
+RUN pip install --no-cache-dir django django-ninja psycopg[binary] faker django-environ tqdm gunicorn whitenoise uvicorn[standard]
+
+# Copiamos el código de la aplicación
+COPY . .
+
+# Copiamos y damos permisos al entrypoint de producción
+COPY docker-entrypoint.prod.sh /app/
+RUN chmod +x /app/docker-entrypoint.prod.sh
+
+# Recopilamos archivos estáticos
+RUN DATABASE_URL="sqlite:///db.sqlite3" SECRET_KEY="dummy" python manage.py collectstatic --no-input
+
+# Cambiamos los permisos al usuario no privilegiado
+RUN chown -R appuser:appgroup /app
+
+# Cambiamos al usuario sin privilegios
+USER appuser
+
+EXPOSE 8000
+
+ENTRYPOINT ["/bin/bash", "/app/docker-entrypoint.prod.sh"]

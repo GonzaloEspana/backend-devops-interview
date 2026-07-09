@@ -1,6 +1,7 @@
-from django.db.models import Q
+from django.db.models import F, Prefetch, Q
 from django.shortcuts import get_object_or_404
-from ninja import Router
+from ninja import Field, Router, Schema
+from ninja.pagination import PaginationBase, paginate
 
 from blog.models import Comment, Post, Tag, User
 from blog.schemas import (
@@ -12,6 +13,20 @@ from blog.schemas import (
     PostListOut,
     UserDetailOut,
 )
+
+
+class MaxLimitPagination(PaginationBase):
+    class Input(Schema):
+        limit: int = Field(100, ge=1, le=100)
+        offset: int = Field(0, ge=0)
+
+    def paginate_queryset(self, queryset, pagination: Input, **params):
+        offset = pagination.offset
+        limit = pagination.limit
+        items = list(queryset[offset: offset + limit])
+        total = queryset.count()
+        return {"items": items, "count": total}
+
 
 router = Router()
 
@@ -28,65 +43,64 @@ def _serialize_tag(tag: Tag) -> dict:
     return {"id": tag.id, "name": tag.name, "slug": tag.slug}
 
 
-def _serialize_post_list(post: Post) -> dict:
-    return {
-        "id": post.id,
-        "title": post.title,
-        "author": _serialize_author(post.author),
-        "tags": [_serialize_tag(t) for t in post.tags.all()],
-        "view_count": post.view_count,
-        "created_at": post.created_at,
-    }
-
-
 @router.get("/posts", response=list[PostListOut])
+@paginate(MaxLimitPagination)
 def list_posts(request):
-    posts = Post.objects.filter(is_published=True).order_by("-created_at")
-    return [_serialize_post_list(p) for p in posts]
+    posts = (
+        Post.objects.filter(is_published=True)
+        .select_related("author")
+        .prefetch_related("tags")
+        .defer("body")
+        .order_by("-created_at")
+    )
+    return posts
 
 
 @router.get("/posts/search", response=list[PostListOut])
+@paginate(MaxLimitPagination)
 def search_posts(request, q: str):
-    posts = Post.objects.filter(
-        Q(title__icontains=q) | Q(body__icontains=q),
-        is_published=True,
-    ).order_by("-created_at")
-    return [_serialize_post_list(p) for p in posts]
+    posts = (
+        Post.objects.filter(
+            Q(title__icontains=q) | Q(body__icontains=q),
+            is_published=True,
+        )
+        .select_related("author")
+        .prefetch_related("tags")
+        .defer("body")
+        .order_by("-created_at")
+    )
+    return posts
 
 
 @router.get("/posts/by-tag/{slug}", response=list[PostListOut])
+@paginate(MaxLimitPagination)
 def posts_by_tag(request, slug: str):
     tag = get_object_or_404(Tag, slug=slug)
-    posts = tag.posts.filter(is_published=True).order_by("-created_at")
-    return [_serialize_post_list(p) for p in posts]
+    posts = (
+        tag.posts.filter(is_published=True)
+        .select_related("author")
+        .prefetch_related("tags")
+        .defer("body")
+        .order_by("-created_at")
+    )
+    return posts
 
 
 @router.get("/posts/{post_id}", response=PostDetailOut)
 def get_post(request, post_id: int):
-    post = get_object_or_404(Post, id=post_id)
+    post = get_object_or_404(
+        Post.objects.select_related("author").prefetch_related(
+            "tags",
+            Prefetch(
+                "comments", queryset=Comment.objects.select_related("author").order_by("created_at")
+            ),
+        ),
+        id=post_id,
+    )
     post.view_count += 1
-    post.save()
+    Post.objects.filter(id=post_id).update(view_count=F("view_count") + 1)
 
-    comments = [
-        {
-            "id": c.id,
-            "author": _serialize_author(c.author),
-            "body": c.body,
-            "created_at": c.created_at,
-        }
-        for c in post.comments.order_by("created_at")
-    ]
-    return {
-        "id": post.id,
-        "title": post.title,
-        "body": post.body,
-        "author": _serialize_author(post.author),
-        "tags": [_serialize_tag(t) for t in post.tags.all()],
-        "comments": comments,
-        "view_count": post.view_count,
-        "created_at": post.created_at,
-        "updated_at": post.updated_at,
-    }
+    return post
 
 
 @router.post("/posts", response=PostCreateOut)
@@ -97,9 +111,9 @@ def create_post(request, payload: PostCreateIn):
         title=payload.title,
         body=payload.body,
     )
-    for slug in payload.tag_slugs:
-        tag = Tag.objects.get(slug=slug)
-        post.tags.add(tag)
+    if payload.tag_slugs:
+        tags = Tag.objects.filter(slug__in=payload.tag_slugs)
+        post.tags.add(*tags)
     return {"id": post.id, "title": post.title}
 
 

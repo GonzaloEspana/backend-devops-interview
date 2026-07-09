@@ -6,3 +6,10 @@ __pycache__/
 .ruff_cache/
 .DS_Store
 *.sqlite3
+
+# Entornos y secretos
+.env
+
+# Archivos de IDE y marcadores temporales
+.idea/
+.migrations_done
